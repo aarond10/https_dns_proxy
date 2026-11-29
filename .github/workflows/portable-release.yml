@@ -2,6 +2,7 @@ name: Portable release
 
 # Daily: builds the static (portable) binary and a Docker image, but only if the
 # source changed since the last release. The release tag is the build date (YYYY.MM.DD).
+# Pull requests that change the same files run the build and tests, but never publish.
 on:
   schedule:
     - cron: '17 3 * * *'
@@ -11,24 +12,34 @@ on:
         description: Release even if nothing changed since the last release
         type: boolean
         default: false
+  pull_request:
+    # Keep in sync with watched_paths in the check job
+    paths:
+      - src/**
+      - CMakeLists.txt
+      - portable/**
+      - .dockerignore
+      - .github/workflows/portable-release.yml
 
 # Actions are pinned by commit hash, not by tag (the version is in the comment).
 # Tags like @v6 are mutable: if an action's repository is compromised, the tag can be
-# moved to malicious code, as happened with tj-actions/changed-files in 2025. This
-# workflow can write releases and packages, so it runs only reviewed, fixed code.
+# moved to malicious code, as happened with tj-actions/changed-files in 2025. The
+# publish job can write releases and packages, so it runs only reviewed, fixed code.
 # To update an action: git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>^{}'
+#
+# Only the publish job gets write access; everything else is read-only.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
+# Pull requests get their own group, so they do not wait behind releases
 concurrency:
-  group: portable-release
+  group: portable-release-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
   cancel-in-progress: false
 
 jobs:
   check:
     # Scheduled runs always use the default branch; this also stops manual runs on other
-    # branches, so only merged code is released
+    # branches and pull requests, so only merged code is released
     if: >-
       github.event_name == 'schedule' ||
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -50,7 +61,7 @@ jobs:
         FORCE: ${{ inputs.force }}
       run: |
         # Only these paths affect the binary, the release assets or how they are
-        # built and checked
+        # built and checked. Keep in sync with the pull_request paths above.
         watched_paths=(src CMakeLists.txt portable .dockerignore .github/workflows/portable-release.yml)
 
         last_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
@@ -81,12 +92,15 @@ jobs:
         echo "changed=$changed" >> "$GITHUB_OUTPUT"
         echo "version=$candidate" >> "$GITHUB_OUTPUT"
 
-  release:
+  # Builds and tests everything without write access or registry credentials. All
+  # third-party code (apt and pip packages, network tests) runs only here.
+  build-test:
     needs: check
-    if: needs.check.outputs.changed == 'true'
+    # check is skipped for pull requests, so this job must not require its success
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.check.outputs.changed == 'true') }}
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.check.outputs.version }}
+      TEST_IMAGE: https_dns_proxy:test
     steps:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
@@ -94,16 +108,7 @@ jobs:
         # context (.git is kept for the version) and into the exported build cache
         persist-credentials: false
 
-    - name: Set image name
-      run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-
     - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-    - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
 
     - name: Build portable binary
       uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -113,9 +118,9 @@ jobs:
         target: binary
         # All temporary files go outside the workspace: a new file in the workspace changes
         # the build context, and the image build below would compile the binary again
-        # (with a different build time) instead of reusing this one
         outputs: type=local,dest=${{ runner.temp }}/out
         cache-from: type=gha
+        # The publish job builds the image from this cache
         cache-to: type=gha,mode=max
 
     - name: Smoke test
@@ -123,8 +128,41 @@ jobs:
       run: |
         file out/https_dns_proxy
         file out/https_dns_proxy | grep -q 'static'
-        out/https_dns_proxy -V | tee versions.txt
-        grep -q HTTP3 versions.txt
+        out/https_dns_proxy -V
+        out/https_dns_proxy -V | grep -q HTTP3
+
+    - name: Build image for testing
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: .
+        file: portable/Dockerfile
+        target: image
+        load: true
+        tags: ${{ env.TEST_IMAGE }}
+        cache-from: type=gha
+        # The docker image store cannot keep attestations; the published image gets them
+        provenance: false
+
+    # The image holds only these three files. The publish job compares the pushed image
+    # with them, so what is published is exactly what was tested here.
+    - name: Collect tested image files
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir -p tested/etc/ssl/certs
+        container=$(docker create "$TEST_IMAGE")
+        for file in https_dns_proxy etc/ssl/certs/ca-certificates.crt etc/services; do
+          docker cp "$container:/$file" "tested/$file"
+        done
+        docker rm "$container"
+        cmp out/https_dns_proxy tested/https_dns_proxy
+
+    # Uploaded before any third-party code runs, so later steps cannot change it
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: tested-image-files
+        path: ${{ runner.temp }}/tested/
+        if-no-files-found: error
+        retention-days: 7
 
     # Unit tests already ran inside the Docker build. These tests need network access,
     # dig, valgrind and Robot Framework, so they run here against the built binary.
@@ -133,7 +171,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends dnsutils valgrind
         python3 -m venv "$RUNNER_TEMP/venv"
-        "$RUNNER_TEMP/venv/bin/pip" install robotframework
+        "$RUNNER_TEMP/venv/bin/pip" install --require-hashes -r portable/test-requirements.txt
 
     - name: Integration tests
       run: |
@@ -159,37 +197,12 @@ jobs:
           ${{ runner.temp }}/robot-results
           ${{ runner.temp }}/robot/valgrind-*.log
 
-    - name: Build and push Docker image
-      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-      with:
-        context: .
-        file: portable/Dockerfile
-        target: image
-        push: true
-        # "latest" is added only after the image passes the checks below
-        tags: ${{ env.IMAGE }}:${{ env.VERSION }}
-        labels: |
-          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          org.opencontainers.image.revision=${{ github.sha }}
-          org.opencontainers.image.version=${{ env.VERSION }}
-          org.opencontainers.image.description=Static https_dns_proxy (DNS-over-HTTPS proxy with HTTP/3) on an empty base image
-        cache-from: type=gha
-
-    - name: Check that the image has the same binary
-      working-directory: ${{ runner.temp }}
-      run: |
-        docker pull "$IMAGE:$VERSION"
-        container=$(docker create "$IMAGE:$VERSION")
-        docker cp "$container:/https_dns_proxy" image_binary
-        docker rm "$container"
-        cmp out/https_dns_proxy image_binary
-
     # The resolver is given by hostname, so this also checks the bundled CA certificates
     # and /etc/services, which only the image provides
     - name: Image test
       run: |
         docker run -d --name image_test -p 127.0.0.1:5053:5053/udp -p 127.0.0.1:5053:5053/tcp \
-          "$IMAGE:$VERSION" -4 -v -v -v -r https://cloudflare-dns.com/dns-query
+          "$TEST_IMAGE" -4 -v -v -v -r https://cloudflare-dns.com/dns-query
         sleep 3
         status=0
         dig +tries=3 +time=5 @127.0.0.1 -p 5053 example.com | grep -q 'status: NOERROR' || status=1
@@ -203,7 +216,7 @@ jobs:
     - name: Image test (HTTP/3 only)
       run: |
         docker run -d --name image_test_http3 -p 127.0.0.1:5053:5053/udp -p 127.0.0.1:5053:5053/tcp \
-          "$IMAGE:$VERSION" -4 -q -v -v -v -r https://cloudflare-dns.com/dns-query
+          "$TEST_IMAGE" -4 -q -v -v -v -r https://cloudflare-dns.com/dns-query
         sleep 3
         status=0
         dig +tries=3 +time=5 @127.0.0.1 -p 5053 example.com | grep -q 'status: NOERROR' || status=1
@@ -216,15 +229,80 @@ jobs:
         fi
         exit "$status"
 
+  # The only job with write access. It runs only the pinned actions below, docker, gh and
+  # the published binary itself; no packages are installed and no tests run here.
+  publish:
+    needs: [check, build-test]
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        persist-credentials: false
+
+    - name: Set image name
+      run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+    - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # Same commit and build cache as build-test. The build is reproducible (the binary
+    # build time is the commit time), so even without cache hits the result is the same;
+    # the next step checks that.
+    - name: Build and push Docker image
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: .
+        file: portable/Dockerfile
+        target: image
+        push: true
+        # "latest" is added only after the check below
+        tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.version=${{ env.VERSION }}
+          org.opencontainers.image.description=Static https_dns_proxy (DNS-over-HTTPS proxy with HTTP/3) on an empty base image
+        cache-from: type=gha
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: tested-image-files
+        path: ${{ runner.temp }}/tested
+
+    - name: Check that the pushed image is the tested one
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir -p published/etc/ssl/certs
+        docker pull "$IMAGE:$VERSION"
+        container=$(docker create "$IMAGE:$VERSION")
+        for file in https_dns_proxy etc/ssl/certs/ca-certificates.crt etc/services; do
+          docker cp "$container:/$file" "published/$file"
+          cmp "tested/$file" "published/$file"
+        done
+        docker rm "$container"
+        published/https_dns_proxy -V > versions.txt
+
     - name: Tag image as latest
       # Copies the tag in the registry, keeping the same digest and attestations
       run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$VERSION"
 
+    # The release binary is taken from the pushed image, built in this job
     - name: Prepare release assets
       working-directory: ${{ runner.temp }}
       run: |
         mkdir dist
-        cp out/https_dns_proxy dist/https_dns_proxy-linux-amd64
+        cp published/https_dns_proxy dist/https_dns_proxy-linux-amd64
         cp "$GITHUB_WORKSPACE/portable/https_dns_proxy.service" dist/
         cd dist && sha256sum -- * > SHA256SUMS
 

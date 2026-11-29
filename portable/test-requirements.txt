@@ -1,0 +1,7 @@
+# Python packages for the functional tests in the portable release workflow.
+# Installed with --require-hashes: pip refuses any file whose hash is not listed here.
+# robotframework has no dependencies. To update, take the version and the sha256 of
+# both files from https://pypi.org/project/robotframework/#files
+robotframework==7.5.1 \
+    --hash=sha256:a46196098d92a30cb8b68c426d8d9a35b048d7936fc2cd9959b8c5c6f57524c8 \
+    --hash=sha256:00f63dc7b0477a137f8a9c1f2e14db8084a4d187a76f3fec6c2567875c32b932

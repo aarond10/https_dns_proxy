@@ -105,7 +105,11 @@ WORKDIR /usr/src/https_dns_proxy
 # libsystemd has no static library, so the build goes without sd_notify support.
 # Unit tests are built with the same static libraries as the binary and must pass,
 # otherwise the build fails. Tests that need network or root run in CI instead.
-RUN cmake . -DUSE_CLANG_TIDY=OFF \
+# SOURCE_DATE_EPOCH (the commit time) makes GCC use it for __DATE__ and __TIME__, so the
+# same commit always gives a byte-identical binary, even when this step is not taken
+# from the build cache (.git is in the build context and differs between checkouts).
+RUN export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date +%s)" \
+ && cmake . -DUSE_CLANG_TIDY=OFF \
       -DBUILD_TESTING=ON \
       -DCMAKE_PREFIX_PATH=$PREFIX \
       -DCUSTOM_LIBCURL_INSTALL_PATH=$PREFIX \
