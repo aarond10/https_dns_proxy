@@ -1,0 +1,15 @@
+**
+!CMakeLists.txt
+!LICENSE
+!https_dns_proxy.service.in
+!src/
+!src/**
+!tests/
+!tests/unit/
+!tests/unit/**
+!tests/linux/
+!tests/linux/**
+!portable/
+!portable/licenses/
+!portable/licenses/**
+**/.git

@@ -1,0 +1,85 @@
+name: Portable build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    paths:
+      - src/**
+      - tests/**
+      - munin/**
+      - CMakeLists.txt
+      - LICENSE
+      - https_dns_proxy.service.in
+      - portable/**
+      - .dockerignore
+      - .github/workflows/portable-ci.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        persist-credentials: false
+
+    - name: Prepare build context
+      run: |
+        mkdir "$RUNNER_TEMP/source"
+        git archive HEAD | tar -x -C "$RUNNER_TEMP/source"
+        echo "SW_VERSION=$(git show -s --date=format:%Y.%m.%d --format=%ad-%h HEAD)" >> "$GITHUB_ENV"
+        echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+    - name: Build portable binary and run unit tests
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: ${{ runner.temp }}/source
+        file: ${{ runner.temp }}/source/portable/Dockerfile
+        target: binary
+        platforms: linux/amd64
+        build-args: |
+          SW_VERSION=${{ env.SW_VERSION }}
+          SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+        outputs: type=local,dest=${{ runner.temp }}/out
+        cache-from: type=gha,scope=portable-ci
+        cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=portable-ci' || '' }}
+
+    - name: Check static linkage and HTTP/3 support
+      working-directory: ${{ runner.temp }}/out
+      run: |
+        file https_dns_proxy
+        file https_dns_proxy | grep -Eq 'static(ally|[-]pie) linked'
+        ./https_dns_proxy -V > versions.txt
+        cat versions.txt
+        grep -Eq '^Features: .*HTTP3([[:space:]]|$)' versions.txt
+        grep -Fx "$SW_VERSION" versions.txt
+
+    - name: Run local TLS integration tests
+      run: |
+        python3 tests/integration/test_tcp_lifecycle.py \
+          --binary "$RUNNER_TEMP/out/https_dns_proxy" --openssl "$(command -v openssl)"
+
+    - name: Package the tested binary
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      working-directory: ${{ runner.temp }}/out
+      run: |
+        sha256sum https_dns_proxy > SHA256SUMS
+        tar -czf "$RUNNER_TEMP/https_dns_proxy-linux-amd64.tar.gz" \
+          https_dns_proxy SHA256SUMS versions.txt licenses
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      with:
+        path: ${{ runner.temp }}/https_dns_proxy-linux-amd64.tar.gz
+        archive: false
+        if-no-files-found: error

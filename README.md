@@ -34,7 +34,8 @@ only makes sense if you trust your DoH provider.
 
 ## Features
 
-* Tiny Size (<30kiB).
+* Tiny Size (<30kiB) when linked against system libraries
+  (the [portable build](#portable-binary-and-docker-image) is larger, see below).
 * Uses curl for HTTP/2 and pipelining, keeping resolve latencies extremely low.
 * Single-threaded, non-blocking select() server for use on resource-starved 
   embedded systems.
@@ -111,6 +112,41 @@ ExecStart=/usr/local/bin/https_dns_proxy \
   -u nobody -g nogroup -r https://doh.opendns.com/dns-query
 ```
 
+### Portable binary and Docker image
+
+For a tested Linux x86_64 build, sign in to GitHub and open the latest
+successful [Portable build run on master](../../actions/workflows/portable-ci.yml?query=branch%3Amaster+event%3Apush+is%3Asuccess).
+Download `https_dns_proxy-linux-amd64.tar.gz` from the run's **Artifacts**
+section. The archive includes the executable, its checksum, dependency
+versions and license notices. GitHub removes artifacts after the repository's
+retention period.
+
+```sh
+tar -xzf https_dns_proxy-linux-amd64.tar.gz
+sha256sum -c SHA256SUMS
+./https_dns_proxy -V
+```
+
+The portable binary is statically linked and supports HTTP/3 (QUIC) with
+`-q`. Its bundled libraries are updated when the binary is rebuilt with newer
+dependencies. It reads CA certificates from
+`/etc/ssl/certs/ca-certificates.crt` by default. On systems with a different
+path, pass `-C`, for example `-C /etc/pki/tls/certs/ca-bundle.crt` on Fedora
+or RHEL. The build runs without systemd notify support.
+
+Build the binary or image locally with Docker Buildx from the repository root:
+
+```sh
+docker buildx build -f portable/Dockerfile --target binary --output type=local,dest=./out .
+docker buildx build -f portable/Dockerfile --target image --load -t https_dns_proxy .
+docker run -d --name https_dns_proxy \
+  -p 127.0.0.1:5053:5053/udp -p 127.0.0.1:5053:5053/tcp \
+  https_dns_proxy -r https://cloudflare-dns.com/dns-query
+```
+
+The locally built image runs as an unprivileged user and listens on port 5053.
+The example publishes DNS only on the host's loopback address.
+
 ### OpenWRT package install
 
 There is a package in the [OpenWRT packages](https://github.com/openwrt/packages) repository as well.
@@ -142,7 +178,8 @@ user@arch:~# yay -S https-dns-proxy-git
 
 ### Docker install
 
-There is also an externally maintained [Docker image](https://hub.docker.com/r/bwmoran/https-dns-proxy) for latest git version. Documentation, Dockerfile, and entrypoint script can be viewed on [GitHub](https://github.com/moranbw/https-dns-proxy-docker).  An example run:
+See [Portable binary and Docker image](#portable-binary-and-docker-image) for the
+instructions to build a local image. There is also an externally maintained [Docker image](https://hub.docker.com/r/bwmoran/https-dns-proxy) for latest git version. Documentation, Dockerfile, and entrypoint script can be viewed on [GitHub](https://github.com/moranbw/https-dns-proxy-docker).  An example run:
 
 ```
 ### points towards AdGuard DNS, only use IPv4, increase logging ###
