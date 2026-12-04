@@ -2,6 +2,9 @@ name: CMake
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     # The CMake configure and build commands are platform agnostic and should work equally
@@ -16,7 +19,9 @@ jobs:
         compiler: [gcc-15, clang-22]
 
     steps:
-    - uses: actions/checkout@main
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        persist-credentials: false
 
     - name: Update APT
       run: sudo apt-get update
@@ -47,7 +52,7 @@ jobs:
     - name: Test Linux interface binding
       run: sudo env HDP_RUN_PRIVILEGED_TEST=1 ctest --test-dir "${{github.workspace}}" -R '^outbound_interface_linux$' --output-on-failure --no-tests=error
 
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: ${{ success() || failure() }}
       with:
         name: robot-logs-${{ matrix.compiler }}

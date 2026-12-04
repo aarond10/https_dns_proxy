@@ -1,0 +1,8 @@
+These notices cover the static libraries supplied by Alpine Linux 3.24.
+Check them when changing the Alpine branch or updating the library builds.
+
+c-ares 1.34.9: https://github.com/c-ares/c-ares/tree/v1.34.9
+libev 4.33: https://dist.schmorp.de/libev/Attic/
+musl 1.2.6: https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.6
+
+Notices for the libraries built from source are copied from their pinned revisions.

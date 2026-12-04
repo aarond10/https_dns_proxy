@@ -22,8 +22,8 @@
 #   docker buildx build -f portable/Dockerfile --target binary --output type=local,dest=./out .
 #   -> ./out/https_dns_proxy
 #
-# Docker image (single layer on top of an empty image):
-#   docker buildx build -f portable/Dockerfile --target image -t https_dns_proxy .
+# Docker image:
+#   docker buildx build -f portable/Dockerfile --target image --load -t https_dns_proxy .
 #
 # Why commit hashes and digests, not only tags:
 # git tags and Docker tags are mutable. Whoever controls an upstream repository (or an
@@ -37,8 +37,8 @@
 # To update the base image: docker buildx imagetools inspect alpine:3.24
 FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS build
 
-ARG OPENSSL_VERSION=openssl-4.1.0
-ARG OPENSSL_COMMIT=2f4e3a5fec05394068cfa7379890ab552483a8a6
+ARG OPENSSL_VERSION=openssl-4.1.1
+ARG OPENSSL_COMMIT=e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39
 ARG NGHTTP3_VERSION=v1.18.0
 ARG NGHTTP3_COMMIT=dbfc24286138cb0b6490160e7ca87fe1ce6722a0
 ARG NGTCP2_VERSION=v1.25.0
@@ -99,27 +99,36 @@ RUN git clone --depth 1 -b ${CURL_VERSION} https://github.com/curl/curl \
       --disable-ldap --disable-ldaps --disable-docs --disable-manual \
  && make -j$(nproc) && make install
 
-COPY . /usr/src/https_dns_proxy
 WORKDIR /usr/src/https_dns_proxy
+COPY CMakeLists.txt LICENSE https_dns_proxy.service.in ./
+COPY src/ src/
+COPY tests/unit/ tests/unit/
+COPY tests/linux/ tests/linux/
+COPY portable/licenses/ /licenses/
+RUN cp LICENSE /licenses/https_dns_proxy.txt \
+ && cp /usr/src/openssl/LICENSE.txt /licenses/openssl.txt \
+ && cp /usr/src/nghttp3/COPYING /licenses/nghttp3.txt \
+ && cp /usr/src/ngtcp2/COPYING /licenses/ngtcp2.txt \
+ && cp /usr/src/nghttp2/COPYING /licenses/nghttp2.txt \
+ && cp /usr/src/curl/COPYING /licenses/curl.txt
 
 # libsystemd has no static library, so the build goes without sd_notify support.
 # Unit tests are built with the same static libraries as the binary and must pass,
 # otherwise the build fails. Tests that need network or root run in CI instead.
-# SOURCE_DATE_EPOCH (the commit time) makes GCC use it for __DATE__ and __TIME__, so the
-# same commit always gives a byte-identical binary, even when this step is not taken
-# from the build cache (.git is in the build context and differs between checkouts).
-RUN export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date +%s)" \
- && cmake . -DUSE_CLANG_TIDY=OFF \
+# CI gets the version and build time from its Git checkout and passes only these values.
+ARG SW_VERSION
+ARG SOURCE_DATE_EPOCH
+RUN cmake . -DUSE_CLANG_TIDY=OFF \
+      -DSW_VERSION="$SW_VERSION" \
       -DBUILD_TESTING=ON \
       -DCMAKE_PREFIX_PATH=$PREFIX \
       -DCUSTOM_LIBCURL_INSTALL_PATH=$PREFIX \
       -DCMAKE_EXE_LINKER_FLAGS="-static" \
       -DCMAKE_C_STANDARD_LIBRARIES="$(pkg-config --static --libs libcurl libcares)" \
  && make -j$(nproc) \
- && ctest -L unit --output-on-failure \
+ && ctest -L unit --output-on-failure --no-tests=error \
  && strip https_dns_proxy
 
-# Everything the image needs is gathered in one directory, so it is copied as a single layer.
 # /etc/services is needed by c-ares to resolve the "https" service name when bootstrapping
 # a resolver given by hostname.
 RUN mkdir -p /rootfs/etc/ssl/certs \
@@ -129,9 +138,11 @@ RUN mkdir -p /rootfs/etc/ssl/certs \
 
 FROM scratch AS binary
 COPY --from=build /usr/src/https_dns_proxy/https_dns_proxy /https_dns_proxy
+COPY --from=build /licenses/ /licenses/
 
 FROM scratch AS image
 COPY --from=build /rootfs/ /
+COPY --from=build /licenses/ /licenses/
 USER 65534:65534
 EXPOSE 5053/udp 5053/tcp
 # Listen on all interfaces inside the container; a later -a overrides it
